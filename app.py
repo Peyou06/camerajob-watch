@@ -933,6 +933,114 @@ def export_excel():
                      as_attachment=True,download_name=f"camerajob_{now_fmt('%Y%m%d_%H%M')}.xlsx")
 
 
+# ─── Nouvelles pages ──────────────────────────────────────────────────────────
+@app.route('/portails')
+def portails():
+    return render_template('portails.html')
+
+@app.route('/cv')
+def cv_page():
+    return render_template('cv.html')
+
+@app.route('/parametres')
+def parametres():
+    return render_template('parametres.html')
+
+# ─── API Portails ──────────────────────────────────────────────────────────────
+def _ensure_portails_table(conn):
+    conn.execute('''CREATE TABLE IF NOT EXISTS portails (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL, url TEXT NOT NULL,
+        category TEXT DEFAULT 'Emploi',
+        description TEXT, created_at TEXT
+    )''')
+    conn.commit()
+    if conn.execute('SELECT COUNT(*) FROM portails').fetchone()[0] == 0:
+        seed_portails = [
+            ('MinaJobs Cameroun','https://minajobs.net','Emploi','Offres emplois et stages au Cameroun'),
+            ('InfosConcours Education','https://infosconcourseducation.com','Concours','Concours, recrutements et bourses'),
+            ('Louma Jobs','https://louma-jobs.com/cameroun/','Emploi','15000+ offres emploi Cameroun'),
+            ('UNJobs Yaoundé','https://unjobs.org/duty_stations/yao','ONG/ONU','Offres ONU et ONG à Yaoundé'),
+            ('Cameroon Desks','https://www.cameroondesks.com/','Emploi','Emplois, concours, bourses Cameroun'),
+            ('Emploi.cm','https://www.emploi.cm/','Emploi','Principal portail emploi officiel'),
+            ('Emploi Cari Africa','https://emploi.cm.cari.africa/emploi','Emploi','Offres emploi Cari Africa Cameroun'),
+            ('JobArtis Cameroun','https://www.jobartiscameroun.com/emplois','Emploi','Emploi artisanat et services'),
+            ('Alerte Emploi Cameroun','https://alerteemploicameroun.com','Emploi','Alertes emploi quotidiennes'),
+            ('LinkedIn Cameroun','https://cm.linkedin.com/jobs/cameroun-jobs?countryRedirected=1','Emploi','Offres LinkedIn Cameroun'),
+        ]
+        conn.executemany('INSERT INTO portails(name,url,category,description,created_at) VALUES(?,?,?,?,?)',
+                         [(n,u,c,d,now_iso()) for n,u,c,d in seed_portails])
+        conn.commit()
+
+@app.route('/api/portails')
+def api_portails():
+    conn = get_db()
+    _ensure_portails_table(conn)
+    rows = conn.execute('SELECT * FROM portails ORDER BY category,name').fetchall()
+    conn.close()
+    return jsonify([dict(r) for r in rows])
+
+@app.route('/api/portails/add', methods=['POST'])
+def api_add_portail():
+    d = request.get_json()
+    if not d.get('name') or not d.get('url'):
+        return jsonify({'error':'Nom et URL requis'}),400
+    conn = get_db()
+    _ensure_portails_table(conn)
+    conn.execute('INSERT INTO portails(name,url,category,description,created_at) VALUES(?,?,?,?,?)',
+                 (d['name'],d['url'],d.get('category','Emploi'),d.get('description',''),now_iso()))
+    pid = conn.execute('SELECT last_insert_rowid()').fetchone()[0]
+    conn.commit(); conn.close()
+    return jsonify({'success':True,'id':pid})
+
+@app.route('/api/portails/<int:pid>', methods=['DELETE'])
+def api_del_portail(pid):
+    conn = get_db()
+    conn.execute('DELETE FROM portails WHERE id=?',(pid,))
+    conn.commit(); conn.close()
+    return jsonify({'success':True})
+
+@app.route('/api/offers/add-from-url', methods=['POST'])
+def add_offer_from_url():
+    import urllib.request
+    d = request.get_json()
+    url = d.get('url','').strip()
+    if not url: return jsonify({'error':'URL requise'}),400
+    HDR = {'User-Agent':'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120',
+           'Accept-Language':'fr-FR,fr;q=0.9','Accept':'text/html,*/*'}
+    try:
+        req = urllib.request.Request(url, headers=HDR)
+        with urllib.request.urlopen(req, timeout=15) as r:
+            html = r.read().decode('utf-8', errors='replace')
+        tm = re.search(r'<title[^>]*>(.*?)</title>', html, re.S|re.I)
+        title = re.sub(r'<[^>]+>','', tm.group(1) if tm else '').strip()
+        title = re.sub(r'\s+',' ', title)[:250] or f'Offre depuis {url[:60]}'
+        for sep in [' | ',' - ',' — ',' – ']:
+            if sep in title: title = title.split(sep)[0].strip(); break
+        org_m = re.search(r'property=["\']og:site_name["\'][^>]*content=["\']([^"\']*)["\']', html, re.I)
+        org = org_m.group(1).strip() if org_m else re.sub(r'^https?://(www\.)?',"",url).split('/')[0]
+        desc_m = re.search(r'name=["\']description["\'][^>]*content=["\']([^"\']*)["\']', html, re.I)
+        desc = desc_m.group(1).strip()[:500] if desc_m else ''
+        if d.get('preview_only'):
+            return jsonify({'title':title,'organization':org,'description':desc})
+        conn = get_db()
+        conn.execute('''INSERT INTO offers(offer_type,title,organization,location,description,sector,url,source_name,scraped_at)
+                       VALUES(?,?,?,?,?,?,?,?,?)''',
+                     (d.get('offer_type','emploi'),title,org,d.get('location','Cameroun'),
+                      desc,scraper._guess_sector(title),url,'Manuel (URL)',now_iso()))
+        oid = conn.execute('SELECT last_insert_rowid()').fetchone()[0]
+        conn.commit(); conn.close()
+        return jsonify({'success':True,'id':oid,'title':title,'organization':org})
+    except Exception as e:
+        return jsonify({'error':str(e)[:200]}),500
+
+@app.route('/api/db/reset-offers', methods=['POST'])
+def reset_offers():
+    conn = get_db()
+    conn.execute('UPDATE offers SET is_active=0')
+    conn.commit(); conn.close()
+    return jsonify({'success':True})
+
 @app.route('/sw.js')
 def service_worker():
     """Service Worker doit être servi depuis la racine pour le scope PWA"""
